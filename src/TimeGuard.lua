@@ -21,6 +21,11 @@ TimeGuard = TimeGuard or {}
 local TimeGuard_mt = Class(TimeGuard)
 
 local DAY_MS = 24 * 60 * 60 * 1000   -- 86,400,000 ms (confirmed vs AbstractMission)
+local HOUR_MS = 60 * 60 * 1000       -- 3,600,000 ms
+-- The engine adds this many hours before it floors dayTime into currentHour, so
+-- it sends HOUR_CHANGED up to 360 game ms before the hour mark. The hour index
+-- uses the same offset, or that tick would still read the old hour (0, then 2).
+local HOUR_OFFSET = 0.0001
 local PERIODS_PER_YEAR = 12          -- FS25: 12 periods (months) per year
 
 -- The suite's canonical month length for CALENDAR-rated burden invariance. A
@@ -48,6 +53,10 @@ function TimeGuard.new()
     self.tickSubs      = { hour = {}, day = {}, month = {}, year = {} }
     self.tickSubOrder  = { hour = {}, day = {}, month = {}, year = {} }
 
+    -- Highest clock index each tick has seen on this peer (not saved). nil until
+    -- seeded: on a client the first tick seeds it (#11 part a).
+    self.seen          = { hour = nil, day = nil, month = nil, year = nil }
+
     -- Core-service state.
     self.enabled       = true
     self.synced        = false
@@ -67,6 +76,12 @@ end
 
 function TimeGuard:onMissionLoaded()
     self:_seedClock()
+    -- A client's clock at load can be stale (the server corrects it later), so
+    -- only the server seeds the crossed counts here; a client seeds at its
+    -- first tick.
+    if g_currentMission ~= nil and g_currentMission:getIsServer() then
+        self:_seedCrossed()
+    end
     self:_subscribeCalendar()
     self:_bindBedrock()
 
@@ -106,6 +121,7 @@ function TimeGuard:onMissionDelete()
     self.settingsHubBound = false
     self.ledgerRestored = false
     self.synced       = false
+    self.seen         = { hour = nil, day = nil, month = nil, year = nil }
 end
 
 function TimeGuard:save()
@@ -167,11 +183,11 @@ end
 -- =========================================================
 
 function TimeGuard:onHourChanged()
-    self:_fireTick("hour")
+    self:_fireTick("hour", self:_crossed("hour"))
 end
 
 function TimeGuard:onDayChanged()
-    self:_fireTick("day")
+    self:_fireTick("day", self:_crossed("day"))
     self:_settleIfServer("day")
 end
 
@@ -189,11 +205,17 @@ function TimeGuard:onPeriodChanged()
     end
     self.currentPeriod = newPeriod
 
-    self:_fireTick("month")
+    self:_fireTick("month", self:_crossed("month"))
     self:_settleIfServer("month")
 
+    -- The year tick fires on the period wrap, as before, and also when the
+    -- clock's year moved without a wrap (one message can cross several months).
+    -- The year settle keeps the wrap test.
+    local yearCrossed, yearFromClock = self:_crossed("year")
+    if rolledYear or (yearFromClock and yearCrossed > 0) then
+        self:_fireTick("year", yearCrossed)
+    end
     if rolledYear then
-        self:_fireTick("year")
         self:_settleIfServer("year")
     end
 
@@ -212,6 +234,65 @@ function TimeGuard:_settleIfServer(cadence)
         return
     end
     self.scheduler:settle(cadence)
+end
+
+-- =========================================================
+-- Crossed counts for tick subscribers (#11 part a)
+-- =========================================================
+-- A tick's ctx.boundariesCrossed is how far the game clock moved in the tick's
+-- unit since that tick last fired on this peer, never the number of messages:
+-- the engine sends one HOUR_CHANGED for several hours when one frame crosses
+-- several hours. Forward only: a clock set back gives 0 and the highest index
+-- seen is kept, so re-lived hours are not counted again. Per peer, not saved.
+-- A days-per-month change needs no re-seed: the game applies it at a day change
+-- and keeps currentMonotonicDay, currentPeriod and currentYear (seen in game);
+-- only currentDay is re-mapped, and no count reads currentDay.
+
+-- The clock's absolute index in a tick unit, or nil when the field is missing.
+-- Hour: monotonic day * 24 + the hour of dayTime. dayTime wraps in the same step
+-- that adds one to the monotonic day, while currentHour is set before the wrap
+-- (it can read 29), so the hour comes from dayTime, not from currentHour.
+function TimeGuard:_clockIndex(unit)
+    local env = self:_env()
+    if env == nil then return nil end
+    if unit == "hour" then
+        if env.currentMonotonicDay == nil or env.dayTime == nil then return nil end
+        return env.currentMonotonicDay * 24 + math.floor(env.dayTime / HOUR_MS + HOUR_OFFSET)
+    elseif unit == "day" then
+        return env.currentMonotonicDay
+    elseif unit == "month" then
+        if env.currentYear == nil or env.currentPeriod == nil then return nil end
+        return env.currentYear * PERIODS_PER_YEAR + (env.currentPeriod - 1)
+    elseif unit == "year" then
+        return env.currentYear
+    end
+    return nil
+end
+
+-- Count for one tick, computed once per message. Returns the count and whether
+-- it came from the clock. When a field is missing, or on a client's first tick
+-- (nothing seen yet), the count is 1, as before this count existed.
+function TimeGuard:_crossed(unit)
+    local now = self:_clockIndex(unit)
+    if now == nil then
+        return 1, false
+    end
+    local seen = self.seen[unit]
+    if seen == nil then
+        self.seen[unit] = now
+        return 1, false
+    end
+    if now > seen then
+        self.seen[unit] = now
+        return now - seen, true
+    end
+    return 0, true
+end
+
+function TimeGuard:_seedCrossed()
+    for unit in pairs(self.tickSubs) do
+        self.seen[unit] = self:_clockIndex(unit)
+    end
 end
 
 -- =========================================================
@@ -321,11 +402,15 @@ function TimeGuard:unsubscribeTick(event, id)
     end
 end
 
-function TimeGuard:_fireTick(event)
+function TimeGuard:_fireTick(event, crossed)
     local subs = self.tickSubs[event]
     if subs == nil then return end
-    local ctx = self:buildSettleContext(event == "hour" and "day" or event)
+    local ctx = self:buildSettleContext(event)
     ctx.tickEvent = event
+    ctx.boundariesCrossed = crossed or 1
+    if event == "hour" then
+        ctx.hourIndex = self:_clockIndex("hour")
+    end
     for _, id in ipairs(self.tickSubOrder[event]) do
         local cb = subs[id]
         if cb ~= nil then
@@ -502,6 +587,8 @@ function TimeGuard:consoleCommandStatus()
     table.insert(lines, string.format("  clock: year=%d period=%d/%d daysPerPeriod=%d monthCounter=%d monotonicDay=%s norm=%.3f",
         self.yearCounter, self.currentPeriod, PERIODS_PER_YEAR, self.daysPerPeriod,
         self.monthCounter, tostring(self:getCounter("day")), self:getNormalizationFactor()))
+    table.insert(lines, string.format("  seen: hour=%s day=%s month=%s year=%s",
+        tostring(self.seen.hour), tostring(self.seen.day), tostring(self.seen.month), tostring(self.seen.year)))
     for _, line in ipairs(self.scheduler:getStatusLines()) do
         table.insert(lines, line)
     end

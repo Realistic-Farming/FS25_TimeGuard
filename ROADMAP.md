@@ -1,0 +1,8 @@
+# Roadmap
+
+## 2026-12-03: tick crossed count (#11)
+
+- [x] Every tick context (hour, day, month, year) has `boundariesCrossed`: the number of hours, days, months or years that the game clock moved since that tick last fired on this peer. The count comes from the clock, not from the number of engine messages. The hour tick also has `hourIndex`. Nothing is saved, and no mod reads the count yet.
+- [x] Tests: `tick_crossed_count_test.lua`, 66 assertions; 51 of them fail on `development`. A battery of 11 mutants: 11 killed.
+- [x] In game (single player, 1 day per month): 1x, 120x, sleep, 1000000x, 1x across midnight, a forward clock set of 2 hours by script (no hour message; the next tick gave 3) and three days-per-month changes. The hour count equals the clock hours in each case.
+- [~] Not proved: multiplayer (a client seeds at its first tick), and a skip of more than one day by another mod.
