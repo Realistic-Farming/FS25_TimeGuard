@@ -37,8 +37,8 @@ local tg = (g_currentMission ~= nil and g_currentMission.timeGuard) or g_timeGua
   - The year tick fires on the month wrap (12 to 1), as before, and also if one month message crosses a year without a wrap (not seen in game; the year settle of accruals then waits for the next wrap).
   - `ctx.cadence` and `ctx.tickEvent` are the tick's event. The hour tick also has `ctx.hourIndex`, the absolute game hour: `currentMonotonicDay * 24 + floor(dayTime / 3600000 + 0.0001)`. The midnight tick comes up to 360 game ms before the day changes, so `ctx.monotonicDay` can still be the old day there; `floor(hourIndex / 24)` is the day of the hour.
 - `tg:registerAccrual(id, spec)` — `spec = { cadence = "day"|"month"|"year", flowClass = "calendar"|"usage"|"event"|"simulation", firstPeriodPolicy = "prorate"|"full"|"skip", priority = number, onSettle = function(ctx) ... end }`. `cadence` is required; a missing or unrecognized value is rejected, `registerAccrual` returns `false`, and nothing is registered (no silent daily default). The callback runs server-only, once per crossed boundary, and does its own money write. `simulation` is for non-money state evolution (day-cadence work that must survive skipped days with no forfeit); nothing that writes money may ever register under it.
-- `tg:normalizePerDay(rate)` — scale a calendar-rated per-day rate by days-per-month. Usage/event flows are not normalized.
-- `tg:getContext()` — the current calendar context (period, year, days-per-month, days elapsed in period, normalization factor, synced flag).
+- `tg:normalizePerDay(rate)`: scale a calendar-rated per-day rate by days-per-month: `rate * REFERENCE_DAYS_PER_PERIOD / daysPerPeriod`. The suite's reference month is 15 days (`TimeGuard.REFERENCE_DAYS_PER_PERIOD`; it was 30 before 2026-12-10), so a per-day rate keeps the weight of a 15 day month on any days-per-month setting. Usage/event flows are not normalized.
+- `tg:getContext()`: the current calendar context (period, year, days-per-month, days elapsed in period, normalization factor (`15 / daysPerPeriod`), synced flag).
 
 ## Core API connections (delegate-when-present, neutral when absent)
 

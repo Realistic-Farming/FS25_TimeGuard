@@ -28,11 +28,14 @@ local HOUR_MS = 60 * 60 * 1000       -- 3,600,000 ms
 local HOUR_OFFSET = 0.0001
 local PERIODS_PER_YEAR = 12          -- FS25: 12 periods (months) per year
 
--- The suite's canonical month length for CALENDAR-rated burden invariance. A
+-- The suite's reference month length for CALENDAR-rated burden invariance. A
 -- per-day rate passed through normalizePerDay() is scaled so a whole month
 -- always carries the weight of REFERENCE_DAYS_PER_PERIOD days regardless of the
--- player's days-per-month setting. The balance pass owns this number.
-TimeGuard.REFERENCE_DAYS_PER_PERIOD = 30
+-- player's days-per-month setting: factor = REFERENCE_DAYS_PER_PERIOD / daysPerPeriod.
+-- 15 days is the month length that the Soil Fertilizer leaching rule and the
+-- Seasonal Crop Stress drought rate already use (decided on #11, 2026-12-10;
+-- it was 30 before). Usage and event flows are not normalized.
+TimeGuard.REFERENCE_DAYS_PER_PERIOD = 15
 
 TimeGuard.SAVE_FILE      = "RealisticFarming_TimeGuard.xml"   -- own-file fallback
 TimeGuard.LEDGER_MODULE  = "FS25_TimeGuard"                    -- id in StateLedger/NetworkSync/SettingsHub
