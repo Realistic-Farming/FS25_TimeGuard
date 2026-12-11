@@ -14,6 +14,9 @@
 --     cursor is restored and any boundaries crossed since are caught up.
 --   * Catch-up, no forfeit. A skip/time-warp that crosses several boundaries
 --     in one frame settles each of them (the callback receives boundariesCrossed).
+--     The one exception is a period in which TimeGuard was switched off for
+--     all of it (advanceWithoutSettle): a money flow gives it up. A simulation
+--     flow keeps settling on its normal boundaries.
 --   * Deterministic order. Accruals settle in (priority, id) order, never pairs().
 --   * Never double-settles. cursor == currentCounter => nothing due.
 --
@@ -28,6 +31,15 @@ local TimeGuardScheduler_mt = Class(TimeGuardScheduler)
 TimeGuardScheduler.CADENCES = { day = true, month = true, year = true }
 TimeGuardScheduler.FLOW_CLASSES = { calendar = true, usage = true, event = true, simulation = true }
 TimeGuardScheduler.FIRST_POLICIES = { prorate = true, full = true, skip = true }
+
+-- The flow classes that move or charge money, or stand for an event. A period in
+-- which TimeGuard was off for all of it is given up. "simulation" is state (crop,
+-- soil, herd): the plants did not stop growing, so it settles as always.
+TimeGuardScheduler.FORFEIT_WHILE_OFF = { calendar = true, usage = true, event = true }
+
+-- Keys of the saved cursor table that start with this are not accrual ids
+-- (TimeGuard stores its own switch there). An accrual may not use such an id.
+TimeGuardScheduler.RESERVED_PREFIX = "__"
 
 function TimeGuardScheduler.new(clock)
     local self = setmetatable({}, TimeGuardScheduler_mt)
@@ -45,7 +57,7 @@ end
 ---@param spec table   { cadence="day"|"month"|"year", flowClass, firstPeriodPolicy, priority, onSettle }
 ---@return boolean success
 function TimeGuardScheduler:registerAccrual(id, spec)
-    if type(id) ~= "string" or id == "" then
+    if type(id) ~= "string" or id == "" or id:sub(1, #TimeGuardScheduler.RESERVED_PREFIX) == TimeGuardScheduler.RESERVED_PREFIX then
         TGLogger.warning("registerAccrual: invalid id '%s', ignoring", tostring(id))
         return false
     end
@@ -64,6 +76,9 @@ function TimeGuardScheduler:registerAccrual(id, spec)
         return false
     end
     local flowClass = spec.flowClass or "calendar"
+    -- Only a class the mod declared is trusted to say "this is money". A missing
+    -- or unknown class is defaulted to "calendar" and is never given up.
+    local explicitClass = spec.flowClass ~= nil and TimeGuardScheduler.FLOW_CLASSES[spec.flowClass] == true
     if not TimeGuardScheduler.FLOW_CLASSES[flowClass] then
         TGLogger.warning("registerAccrual('%s'): unknown flowClass '%s', defaulting to calendar", id, tostring(flowClass))
         flowClass = "calendar"
@@ -80,6 +95,7 @@ function TimeGuardScheduler:registerAccrual(id, spec)
         id                = id,
         cadence           = cadence,
         flowClass         = flowClass,
+        explicitClass     = explicitClass,
         firstPeriodPolicy = firstPolicy,
         priority          = tonumber(spec.priority) or 100,
         onSettle          = spec.onSettle,
@@ -148,7 +164,8 @@ end
 
 ---Settle every accrual of the given cadence up to the current boundary counter.
 ---@param cadence string
-function TimeGuardScheduler:settle(cadence)
+---@param onlyClass string|nil  settle only the accruals of this flow class
+function TimeGuardScheduler:settle(cadence, onlyClass)
     local currentCounter = self.clock:getCounter(cadence)
     if currentCounter == nil then
         return
@@ -156,7 +173,8 @@ function TimeGuardScheduler:settle(cadence)
 
     for _, id in ipairs(self.order) do
         local a = self.accruals[id]
-        if a ~= nil and a.cadence == cadence and a.onSettle ~= nil then
+        if a ~= nil and a.cadence == cadence and a.onSettle ~= nil
+           and (onlyClass == nil or a.flowClass == onlyClass) then
             if a.cursor == nil then
                 self:_seedCursor(a, currentCounter)
             end
@@ -176,7 +194,9 @@ function TimeGuardScheduler:settle(cadence)
                 if ok then
                     a.cursor       = currentCounter
                     a.settledOnce  = true
+                    a.settleFailed = false
                 else
+                    a.settleFailed = true
                     -- Keep the cursor where it was so the next tick retries; never
                     -- advance past a failed settlement (no forfeit, no double-charge).
                     TGLogger.error("accrual '%s' onSettle failed: %s (will retry)", id, tostring(err))
@@ -184,6 +204,39 @@ function TimeGuardScheduler:settle(cadence)
             end
         end
     end
+end
+
+---For a period in which TimeGuard was off for all of it: move the cursor of every
+---money accrual of this cadence to the current boundary without calling its
+---onSettle, so that period is never paid or charged. Only an accrual that
+---declared its class as calendar, usage or event moves. A "simulation" accrual
+---is not touched here: the caller settles it on its normal boundary. An accrual
+---with no cursor yet stays unseeded, a placeholder of a mod that is not loaded
+---(it has no declared class) is not touched, and an accrual whose last settle failed keeps
+---its cursor, so the period it still owes from the time TimeGuard was on is
+---retried (the periods off are then settled with it).
+---@param cadence string
+---@return number advanced  how many accruals moved
+function TimeGuardScheduler:advanceWithoutSettle(cadence)
+    local currentCounter = self.clock:getCounter(cadence)
+    if currentCounter == nil then
+        return 0
+    end
+    local advanced = 0
+    for _, id in ipairs(self.order) do
+        local a = self.accruals[id]
+        if a ~= nil and a.cadence == cadence
+           and a.explicitClass and TimeGuardScheduler.FORFEIT_WHILE_OFF[a.flowClass]
+           and not a.settleFailed
+           and a.cursor ~= nil and a.cursor < currentCounter then
+            TGLogger.debug("Time Guard off: '%s' gives up %d %s period(s)", id, currentCounter - a.cursor, cadence)
+            a.cursor      = currentCounter
+            -- The partial first period is over: a later settle is a full one.
+            a.settledOnce = true
+            advanced = advanced + 1
+        end
+    end
+    return advanced
 end
 
 -- =========================================================
@@ -210,7 +263,8 @@ function TimeGuardScheduler:deserializeCursors(data)
         return
     end
     for id, saved in pairs(data) do
-        if type(id) == "string" and type(saved) == "table" then
+        if type(id) == "string" and type(saved) == "table"
+           and id:sub(1, #TimeGuardScheduler.RESERVED_PREFIX) ~= TimeGuardScheduler.RESERVED_PREFIX then
             local a = self.accruals[id]
             if a == nil then
                 a = { id = id, cadence = "day", flowClass = "calendar",
@@ -223,7 +277,7 @@ function TimeGuardScheduler:deserializeCursors(data)
         end
     end
     self:_rebuildOrder()
-    TGLogger.debug("Restored %d accrual cursor(s)", (function() local n=0 for _ in pairs(data) do n=n+1 end return n end)())
+    TGLogger.debug("Restored %d accrual cursor(s)", (function() local n=0 for _, v in pairs(data) do if type(v) == "table" then n=n+1 end end return n end)())
 end
 
 -- =========================================================
