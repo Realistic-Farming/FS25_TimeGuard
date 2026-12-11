@@ -36,6 +36,11 @@ TimeGuard.REFERENCE_DAYS_PER_PERIOD = 30
 
 TimeGuard.SAVE_FILE      = "RealisticFarming_TimeGuard.xml"   -- own-file fallback
 TimeGuard.LEDGER_MODULE  = "FS25_TimeGuard"                    -- id in StateLedger/NetworkSync/SettingsHub
+-- Saved with the cursors, only while the switch is off: { day, month, year } =
+-- was it on at any time since that cadence's last boundary. A save with no such
+-- key (every save made before) reads as on.
+TimeGuard.OFF_KEY        = "__off"
+local CADENCES = { "day", "month", "year" }
 
 function TimeGuard.new()
     local self = setmetatable({}, TimeGuard_mt)
@@ -59,6 +64,9 @@ function TimeGuard.new()
 
     -- Core-service state.
     self.enabled       = true
+    -- On at any time since the last boundary of this cadence? A period is given
+    -- up only if the switch was off for all of it (server only).
+    self.onSince       = { day = true, month = true, year = true }
     self.synced        = false
     self.bedrockBound  = false
     self.ledgerBound   = false
@@ -120,6 +128,8 @@ function TimeGuard:onMissionDelete()
     self.networkSyncBound = false
     self.settingsHubBound = false
     self.ledgerRestored = false
+    self.enabled      = true   -- the next load sets it again
+    self.onSince      = { day = true, month = true, year = true }
     self.synced       = false
     self.seen         = { hour = nil, day = nil, month = nil, year = nil }
 end
@@ -227,13 +237,20 @@ function TimeGuard:onPeriodChanged()
 end
 
 function TimeGuard:_settleIfServer(cadence)
-    if not self.enabled then
-        return
-    end
     if g_currentMission == nil or not g_currentMission:getIsServer() then
         return
     end
-    self.scheduler:settle(cadence)
+    if self.enabled or self.onSince[cadence] then
+        -- On now, or on at some time in the period that ends here: settle it.
+        self.scheduler:settle(cadence)
+    else
+        -- Off for the whole period: a money accrual gives it up (its cursor moves,
+        -- nothing is paid or charged). State ("simulation") settles as always.
+        self.scheduler:advanceWithoutSettle(cadence)
+        self.scheduler:settle(cadence, "simulation")
+    end
+    -- The next period starts on only if it starts on.
+    self.onSince[cadence] = self.enabled
 end
 
 -- =========================================================
@@ -458,8 +475,9 @@ function TimeGuard:_bindBedrock()
     local ledger = self:_getLedger()
     if ledger ~= nil and not self.ledgerBound then
         ledger:registerModule(TimeGuard.LEDGER_MODULE, {
-            serialize   = function() return self.scheduler:serializeCursors() end,
+            serialize   = function() return self:_serializeState() end,
             deserialize = function(data)
+                self:_restoreEnabled(data)
                 self.scheduler:deserializeCursors(data)
                 self.ledgerRestored = true
             end,
@@ -481,13 +499,17 @@ function TimeGuard:_bindBedrock()
     if hub ~= nil and not self.settingsHubBound then
         hub:registerModule(TimeGuard.LEDGER_MODULE, {
             selfPersisted = true,   -- TimeGuard owns self.enabled; hub is a mirror
+            read = function(key)    -- the hub shows the restored value, not the default
+                if key == "enabled" then return self.enabled end
+                return nil
+            end,
             adminSettings = {
                 { id = "enabled", type = "bool", default = true, adminOnly = true,
                   label = "Time Guard Enabled" },
             },
             onChange = function(key, value)
                 if key == "enabled" then
-                    self.enabled = value ~= false
+                    self:_setEnabled(value ~= false)
                 end
             end,
         })
@@ -501,6 +523,43 @@ function TimeGuard:_bindBedrock()
                      and (hub ~= nil and self.settingsHubBound)
     if allAvailable or (self.ledgerBound and self.networkSyncBound and self.settingsHubBound) then
         self.bedrockBound = true
+    end
+end
+
+-- The saved table: the accrual cursors (id -> record), and OFF_KEY = { day, month, year }
+-- while the switch is off. An older Time Guard reads it as an accrual with no
+-- cursor, which it never saves or settles, so it can still read a save written by
+-- this one.
+function TimeGuard:_serializeState()
+    local out = self.scheduler:serializeCursors()
+    if not self.enabled then
+        out[TimeGuard.OFF_KEY] = {
+            day = self.onSince.day == true, month = self.onSince.month == true, year = self.onSince.year == true,
+        }
+    end
+    return out
+end
+
+-- The one place the switch changes. Turning it on starts "on at some time" for
+-- every cadence's current period.
+function TimeGuard:_setEnabled(value)
+    self.enabled = value == true
+    if self.enabled then
+        for _, c in ipairs(CADENCES) do self.onSince[c] = true end
+    end
+end
+
+-- Only a saved "off" changes the value. No value (every old save) leaves the
+-- default, which is on.
+function TimeGuard:_restoreEnabled(data)
+    -- The server owns the switch; a client's copy is never read (a client settles nothing).
+    if g_currentMission == nil or not g_currentMission:getIsServer() then
+        return
+    end
+    local off = type(data) == "table" and data[TimeGuard.OFF_KEY] or nil
+    if type(off) == "table" then
+        self.enabled = false
+        for _, c in ipairs(CADENCES) do self.onSince[c] = off[c] == true end
     end
 end
 
@@ -536,6 +595,10 @@ function TimeGuard:_saveOwnFile()
     if path == nil then return end
     local xml = XMLFile.create("tg_CursorsXML", path, "timeGuard")
     if xml == nil then return end
+    xml:setBool("timeGuard#enabled", self.enabled ~= false)
+    for _, c in ipairs(CADENCES) do
+        xml:setBool("timeGuard#onSince_" .. c, self.onSince[c] == true)
+    end
     local cursors = self.scheduler:serializeCursors()
     local i = 0
     for id, rec in pairs(cursors) do
@@ -557,6 +620,14 @@ function TimeGuard:_loadOwnFile()
     if path == nil then return end
     local xml = XMLFile.loadIfExists("tg_CursorsXML", path, "timeGuard")
     if xml == nil then return end
+    if g_currentMission ~= nil and g_currentMission:getIsServer() then
+        self.enabled = xml:getBool("timeGuard#enabled", true)
+        if not self.enabled then
+            for _, c in ipairs(CADENCES) do
+                self.onSince[c] = xml:getBool("timeGuard#onSince_" .. c, false)
+            end
+        end
+    end
     local data = {}
     xml:iterate("timeGuard.accrual", function(_, key)
         local id = xml:getString(key .. "#id")

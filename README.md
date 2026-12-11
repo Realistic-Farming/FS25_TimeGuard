@@ -45,6 +45,7 @@ local tg = (g_currentMission ~= nil and g_currentMission.timeGuard) or g_timeGua
 - **StateLedger** — persists the accrual cursors when present; own XML fallback (`RealisticFarming_TimeGuard.xml`) when absent.
 - **NetworkSync** — syncs the published context to clients when present; `synced=false` neutral when absent.
 - **SettingsHub** — the admin `enabled` toggle via `registerModule`.
+- **When the admin toggle is off** — Time Guard keeps counting the calendar and keeps firing tick subscribers. A period (a day, month or year) in which it was off for all of it is not billed: an accrual that declared class `calendar`, `usage` or `event` gives it up (its cursor moves, `onSettle` is not called). A period in which it was on at any time settles as always, so a flip at the boundary changes nothing. A `simulation` accrual, and an accrual with no declared class, settle as always. An accrual whose last settle failed keeps its cursor and is retried. The toggle is saved with the cursors (StateLedger key `__off`, written only while off, with the 'on at any time' flag of each cadence; or `timeGuard#enabled` in the own file); a save with no value reads as on. Ids that start with `__` are not valid accrual ids. Not covered: the cursor of a mod that is not loaded while the toggle is off; the periods after it registers again are settled with the missed ones.
 - **MasterHUD** — not required (no overlay); FarmTablet reads the context directly.
 
 ## Console command
