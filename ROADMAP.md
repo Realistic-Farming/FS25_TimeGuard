@@ -6,3 +6,9 @@
 - [x] Tests: `tick_crossed_count_test.lua`, 66 assertions; 51 of them fail on `development`. A battery of 11 mutants: 11 killed.
 - [x] In game (single player, 1 day per month): 1x, 120x, sleep, 1000000x, 1x across midnight, a forward clock set of 2 hours by script (no hour message; the next tick gave 3) and three days-per-month changes. The hour count equals the clock hours in each case.
 - [~] Not proved: multiplayer (a client seeds at its first tick), and a skip of more than one day by another mod.
+
+## 2026-12-10: reference month 15 (#11)
+
+- [x] `TimeGuard.REFERENCE_DAYS_PER_PERIOD` moves from 30 to 15, the month length of the Soil leaching rule and the Seasonal Crop Stress drought rate (decision on #11). `normalizePerDay`, `getNormalizationFactor` and `getContext().normalizationFactor` halve. No other mod reads them.
+- [x] Tests: `reference_month_test.lua`.
+- [ ] Follow-ups, each its own PR in its own repo: Soil Fertilizer's 3 day reference and Organic Certification's 30 day fallback move to 15.
