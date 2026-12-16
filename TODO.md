@@ -1,5 +1,12 @@
 # TODO
 
+## 2026-12-10: Time Guard off (#11 part d)
+
+- [x] `TimeGuardScheduler:advanceWithoutSettle` and `settle(cadence, onlyClass)`, the 'on at any time in the period' flags, the off branch of `_settleIfServer`, the saved switch (ledger key `__off`, own file `timeGuard#enabled`), the hub `read`, and the reset at mission delete.
+- [x] `tools/test/lua/disabled_periods_test.lua` and a 40-mutant battery `tools/test/mutate_tg_t2_disabled.py`.
+- [ ] Owed: the in-game run, multiplayer, and the Soil Fertilizer re-class of its six non-money accruals (separate Soil change).
+- [ ] Not in this change: the cursor of a mod that comes back (TG-T5).
+
 ## 2026-12-03: tick crossed count (#11)
 
 - [x] `src/TimeGuard.lua`: `_clockIndex`, `_crossed` and `_seedCrossed`; every tick context has `boundariesCrossed`; the hour tick has `hourIndex`; `ctx.cadence` is the tick's own event; the year tick also fires when one message crosses a year without a wrap; `tgStatus` shows the seen values.
